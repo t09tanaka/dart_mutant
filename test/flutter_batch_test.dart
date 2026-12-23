@@ -624,6 +624,72 @@ void main() {
       }
     });
 
+    // A RegExp cannot search a text of 2^31 characters or more (a
+    // RangeError): a wrapper whose tests threw 4.9 GB ended a whole run
+    // that way. What is kept of a wrapper is a line for every error and
+    // every stack trace, and "null" for the stack trace a print has not.
+    group('what was printed and thrown is longer than is kept', () {
+      const ofAPrint = 'null'.length + 2;
+      const ofTheError = 'Expected: <1>'.length + 2;
+
+      /// A wrapper whose test prints [printed] characters and then fails.
+      String printing(int printed, {String error = 'Expected: <1>'}) {
+        final report = Report();
+        final id = report.suite(0);
+        final first = report.start(id, 'first');
+        report
+          ..print(first, 'x' * printed)
+          ..error(first, error)
+          ..done(first, 'failure')
+          ..end(success: false);
+        return report.text;
+      }
+
+      test('the limit is 16 MB', () {
+        expect(suiteTextLimit, 16 * 1024 * 1024);
+      });
+
+      test('as long as the limit, the failure is believed', () {
+        final text = printing(suiteTextLimit - ofAPrint - ofTheError);
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.failed);
+      });
+
+      test('one character longer, it is not', () {
+        final text = printing(suiteTextLimit - ofAPrint - ofTheError + 1);
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.undecided);
+      });
+
+      test('as long as the limit before the last of it, it is not', () {
+        final text = printing(suiteTextLimit - ofAPrint);
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.undecided);
+      });
+
+      test('the form of a compiler error is still found under the limit', () {
+        final text = printing(
+          suiteTextLimit - ofAPrint - 'a.dart:3:4: Error: bad'.length - 2,
+          error: 'a.dart:3:4: Error: bad',
+        );
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.undecided);
+      });
+
+      test('a wrapper after it is read as before', () {
+        final report = Report();
+        final id = report.suite(0);
+        final first = report.start(id, 'first');
+        report
+          ..print(first, 'x' * suiteTextLimit)
+          ..error(first, 'Expected: <1>')
+          ..done(first, 'failure')
+          ..wrapper(1, fails: 'first')
+          ..wrapper(2)
+          ..end(success: false);
+        final suites = suitesOf(report.text).suites;
+        expect(suites[0]!.outcome, Outcome.undecided);
+        expect(suites[1]!.outcome, Outcome.failed);
+        expect(suites[2]!.outcome, Outcome.passed);
+      });
+    });
+
     test('what is no event, and what is not of a wrapper, is left out', () {
       final report = Report()..wrapper(0, fails: 'first');
       final other = report.suite(0, path: '/copy/test/a_test.dart');

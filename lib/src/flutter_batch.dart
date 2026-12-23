@@ -331,6 +331,11 @@ class SuiteRun {
   final bool dirty;
 }
 
+/// How many characters of what the tests of one wrapper printed and threw
+/// are kept ([suitesOf]). A wrapper with more is unclear, and its mutant
+/// gets a start of the test runner of its own.
+const suiteTextLimit = 16 * 1024 * 1024;
+
 /// The runner's own text for a test that ran out of time.
 final _timedOut = RegExp(r'TimeoutException|Test timed out');
 
@@ -357,7 +362,9 @@ bool _isHook(String name) =>
 /// - an error is a test that ran out of time;
 /// - what the tests printed and threw has the form of a compiler error,
 ///   which a start of the test runner of its own is read as a mutant that
-///   does not compile ([classifyRun]).
+///   does not compile ([classifyRun]);
+/// - what the tests printed and threw is longer than [suiteTextLimit], so
+///   that the rest of it is not kept and not searched for that form.
 ///
 /// A line that is no event (the report was cut off in the middle of one)
 /// is left out, and so is an event of a suite that is no wrapper.
@@ -416,9 +423,18 @@ bool _isHook(String name) =>
         final at = suiteOf[event['testID']];
         if (at != null) {
           ended[at] = time;
-          texts.putIfAbsent(at, StringBuffer.new)
-            ..writeln(event['error'] ?? event['message'])
-            ..writeln(event['stackTrace']);
+          // No more than the limit is kept: a RegExp cannot search 2^31
+          // characters or more, and the tests of one wrapper have given
+          // 4.9 GB.
+          final text = texts.putIfAbsent(at, StringBuffer.new);
+          final more =
+              '${event['error'] ?? event['message']}\n'
+              '${event['stackTrace']}\n';
+          if (text.length + more.length > suiteTextLimit) {
+            unclear.add(at);
+          } else {
+            text.write(more);
+          }
           if (event['type'] == 'error') {
             final error = '${event['error']}';
             if (results.containsKey(event['testID']) ||
