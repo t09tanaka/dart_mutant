@@ -331,6 +331,11 @@ class SuiteRun {
   final bool dirty;
 }
 
+/// How many characters of what the tests of one wrapper printed and threw
+/// are kept ([suitesOf]). A wrapper with more is unclear, and its mutant
+/// gets a start of the test runner of its own.
+const suiteTextLimit = 16 * 1024 * 1024;
+
 /// The runner's own text for a test that ran out of time.
 final _timedOut = RegExp(r'TimeoutException|Test timed out');
 
@@ -357,11 +362,42 @@ bool _isHook(String name) =>
 /// - an error is a test that ran out of time;
 /// - what the tests printed and threw has the form of a compiler error,
 ///   which a start of the test runner of its own is read as a mutant that
-///   does not compile ([classifyRun]).
+///   does not compile ([classifyRun]);
+/// - what the tests printed and threw is longer than [suiteTextLimit], so
+///   that the rest of it is not kept and not searched for that form.
 ///
 /// A line that is no event (the report was cut off in the middle of one)
 /// is left out, and so is an event of a suite that is no wrapper.
-({Map<int, SuiteRun> suites, bool? done}) suitesOf(String report) {
+({Map<int, SuiteRun> suites, bool? done}) suitesOf(String report) =>
+    suitesOfLines([
+      for (final line in const LineSplitter().convert(report))
+        (text: line, cut: false),
+    ]);
+
+/// How many bytes of a line of the report are read ([suitesOfLines]). An
+/// event whose text is no longer than [suiteTextLimit] is never a longer
+/// line, whatever its characters: a character is at most six bytes of
+/// JSON (`\u0000`), and the rest of the event is far less than 4096.
+const reportLineLimit = 6 * suiteTextLimit + 4096;
+
+/// The test of a `print` or an `error` event, from the start of its line:
+/// the test runner writes `testID` first, and `type` and `time` last.
+final _testOfLine = RegExp(r'^\{"testID":(\d+),');
+
+/// [suitesOf] for the lines of a report, which need not all be in memory
+/// at a time: the report of a start with 190 wrappers can be several GB,
+/// more than can be read as one text.
+///
+/// A line with `cut` is the start of a line that was too long to read
+/// ([reportLineLimit]). It is not read as an event. Its text alone is
+/// more than is kept of a wrapper, so the wrapper of its test is unclear,
+/// as it would be had the line been read; when its start does not say
+/// which test, every wrapper that has begun is. The time of the line,
+/// which is at its end, is not known: such a line does not move the end
+/// of its wrapper, and an error on it is not looked at.
+({Map<int, SuiteRun> suites, bool? done}) suitesOfLines(
+  Iterable<({String text, bool cut})> lines,
+) {
   final position = <int, int>{};
   final suiteOf = <int, int>{};
   final names = <int, String>{};
@@ -371,11 +407,28 @@ bool _isHook(String name) =>
   final ended = <int, int>{};
   final unclear = <int>{};
   final dirty = <int>{};
-  final texts = <int, StringBuffer>{};
+  // How many characters of each wrapper were searched for the form of
+  // a compiler error, and in which it was found. The text itself is not
+  // kept: 16 MB for each of 190 wrappers is more than there is.
+  final searched = <int, int>{};
+  final compile = <int>{};
   bool? done;
   int? last;
 
-  for (final line in const LineSplitter().convert(report)) {
+  for (final (text: line, :cut) in lines) {
+    if (cut) {
+      final test = _testOfLine.firstMatch(line)?[1];
+      if (test == null) {
+        unclear.addAll(started.keys);
+      } else {
+        // A number too long to be one is the test of no wrapper.
+        final at = suiteOf[int.tryParse(test)];
+        if (at != null) {
+          unclear.add(at);
+        }
+      }
+      continue;
+    }
     final Object? decoded;
     try {
       decoded = jsonDecode(line);
@@ -416,9 +469,28 @@ bool _isHook(String name) =>
         final at = suiteOf[event['testID']];
         if (at != null) {
           ended[at] = time;
-          texts.putIfAbsent(at, StringBuffer.new)
-            ..writeln(event['error'] ?? event['message'])
-            ..writeln(event['stackTrace']);
+          // No more than the limit is searched: the tests of one wrapper
+          // have given 4.9 GB. An event at a time finds what a search of
+          // them all would: the form has no line break in it, and every
+          // event ends with one.
+          final before = searched[at] ?? 0;
+          final more =
+              '${event['error'] ?? event['message']}\n'
+              '${event['stackTrace']}\n';
+          if (before + more.length > suiteTextLimit) {
+            unclear.add(at);
+          } else {
+            searched[at] = before + more.length;
+            if (classifyRun(
+                  // Of a start that failed, whatever its exit code.
+                  exitCode: null,
+                  output: more,
+                  timedOut: false,
+                ) ==
+                compileError) {
+              compile.add(at);
+            }
+          }
           if (event['type'] == 'error') {
             final error = '${event['error']}';
             if (results.containsKey(event['testID']) ||
@@ -457,13 +529,7 @@ bool _isHook(String name) =>
         tests.every(results.containsKey) &&
         others.every((id) => results[id] == 'success') &&
         own.isNotEmpty &&
-        classifyRun(
-              // Of a start that failed, whatever its exit code.
-              exitCode: null,
-              output: '${texts[at]}',
-              timedOut: false,
-            ) !=
-            compileError;
+        !compile.contains(at);
     suites[at] = SuiteRun(
       outcome: !clear
           ? Outcome.undecided
