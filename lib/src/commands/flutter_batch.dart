@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../driver.dart';
 import '../flutter_batch.dart';
+import '../io/files.dart';
 import '../io/process.dart';
 import '../mutation_run.dart';
 import '../schemata.dart';
@@ -57,6 +58,13 @@ Set<String> _treeOf(String root, {required String without}) {
   }
   return found;
 }
+
+/// What the report of the test runner at [path] says ([suitesOf]); a
+/// report that is not there says nothing. The report is read a line at a
+/// time, never as a whole: that of one start has been several GB, and
+/// reading it as one text ended the run with "Out of Memory".
+({Map<int, SuiteRun> suites, bool? done}) suitesIn(String path) =>
+    suitesOfLines(linesOf(path, most: reportLineLimit));
 
 /// Runs the tests of [path] on the mutants [ids] that are built into
 /// [content], in the working copies [copies] of a Flutter package: in each,
@@ -231,11 +239,7 @@ Future<BuiltInRun> runFlutterBatch({
             } else if (quiet.limit != null && !looked) {
               // The second wrapper has begun. The report in the file can
               // be a line behind the output: then the next event looks.
-              final first = hopeless(
-                suitesOf(
-                  report.existsSync() ? report.readAsStringSync() : '',
-                ).suites[0],
-              );
+              final first = hopeless(suitesIn(report.path).suites[0]);
               looked = first != null;
               if (first ?? false) {
                 giveUp(notPassingInWrapper);
@@ -260,9 +264,7 @@ Future<BuiltInRun> runFlutterBatch({
         if (failure != null) {
           return;
         }
-        final read = suitesOf(
-          report.existsSync() ? report.readAsStringSync() : '',
-        );
+        final read = suitesIn(report.path);
         if (!result.limited &&
             !attributable(
               exitCode: result.exitCode!,

@@ -89,10 +89,11 @@ bool isFlutterTest(List<String> command) => _flutterTestAt(command) != null;
 /// The one start of the test runner for the wrappers [wrappers]: one test
 /// file at a time (two would share the files of the package), every test
 /// of each (no `--fail-fast`: the first failing test of one mutant would
-/// end the run for all of them), a test with the time it has in a start of
-/// its own ([perTestTimeoutSeconds]), and the report of the test runner in
-/// the file [report] as well, which is the one that is read: nothing a
-/// test prints gets into it.
+/// end the run for all of them; the wrapper of a mutant leaves out its own
+/// tests after one that failed, see [wrapperSource]), a test with the time
+/// it has in a start of its own ([perTestTimeoutSeconds]), and the report
+/// of the test runner in the file [report] as well, which is the one that
+/// is read: nothing a test prints gets into it.
 List<String> batchCommand(
   List<String> command, {
   required String report,
@@ -215,15 +216,38 @@ String? wrapperObstacle(
 /// process, from before the first line of the tests, and two mutants share
 /// nothing that two starts of the test runner do not share.
 ///
-/// But for the files of the package: the wrappers of a file are run in one
-/// working copy, one after the other, and a test file of which a test has
-/// failed is run to its end (a start per mutant has `--fail-fast`), so more
-/// can be left there than a start per mutant leaves. So before its tests
-/// run (in a `setUpAll`, which runs before any other), a wrapper compares
-/// what is in the working copy [root] with what was there when the first
-/// wrapper ran (the file `tree` in [state], both absolute): the names of
-/// its directories, and the names, the sizes and the times of its files,
-/// without `.dart_tool` and `build`. When that is not the same, the wrapper
+/// **After the first test of a mutant that failed for good, its other tests
+/// are left out**: that is all there is to know about the mutant, and a
+/// start per mutant has `--fail-fast`. With a mutant that makes most tests
+/// run out of time, the rest would take their number times
+/// [perTestTimeoutSeconds]. The test runner still goes through them, so
+/// each is left out where it would run: the declarer that `package:test_api`
+/// has in the zone of `main`, with which `test`, `group`, `setUp` and the
+/// others declare what they are given, is replaced by one that gives it the
+/// same with a look at the test before in front. When that has failed, a
+/// test does not run, nor its `setUp`s and `tearDown`s, nor the `setUpAll`
+/// and `tearDownAll` of a group of which nothing has run. The `tearDownAll`
+/// of a group of which something has run is run. A test that fails and is
+/// tried again (`retry`) is the same test, and has not failed for good.
+/// (What a [testConfigName] at the top of the package declares is not left
+/// out: `flutter test` calls that one, around the `main` of the wrapper.)
+///
+/// A test that is left out says so ([leftOut]), so that the report is not
+/// read as if it had passed ([suitesOf]). Without a mutant nothing is
+/// left out: such a wrapper shows that the tests pass, and has none of
+/// this. The declarer is no part of an API: with a version in which it is
+/// gone the wrapper of a mutant does not compile, and the mutant gets a
+/// start of its own.
+///
+/// What two mutants do share is the files of the package: the wrappers of a
+/// file are run in one working copy, one after the other. A test that
+/// failed can leave a file there, and so can a `tearDownAll` after it, which
+/// a start per mutant does not run (it ends with the test). So before its
+/// tests run (in a `setUpAll`, which runs before any other), a wrapper
+/// compares what is in the working copy [root] with what was there when
+/// the first wrapper ran (the file `tree` in [state], both absolute): the
+/// names of its directories, and the names, the sizes and the times of its
+/// files, without `.dart_tool` and `build`. When that is not the same, the wrapper
 /// fails there, no test of it is run, and the mutant gets a start of its
 /// own. The first wrapper, which has no mutant, compares it once more when
 /// its tests have run: tests that pass and leave something are no tests to
@@ -239,13 +263,17 @@ String wrapperSource({
   required String root,
   required String state,
   String? config,
-}) =>
-    '''
+}) {
+  final mutant = id != noMutant;
+  final start = config == null
+      ? '(tests.main as dynamic)()'
+      : 'config.testExecutable(tests.main)';
+  return '''
 // Written by dart_mutant for one run, and removed with it.
-import 'dart:io';
+${mutant ? "import 'dart:async';\n" : ''}import 'dart:io';
 
 import ${dartString(testLibrary)};
-
+${mutant ? _declarerImports : ''}
 import ${dartString(target)} as target;
 import ${dartString(test)} as tests;
 ${config == null ? '' : 'import ${dartString(config)} as config;\n'}
@@ -282,7 +310,7 @@ Object? main() {
     if (!first.existsSync()) {
       first.writeAsStringSync(_tree(), flush: true);
       _first = true;
-    }${id == noMutant ? '' : """ else if (first.readAsStringSync() != _tree()) {
+    }${!mutant ? '' : """ else if (first.readAsStringSync() != _tree()) {
       throw StateError('dart_mutant: $leftBefore');
     }"""}
   });
@@ -291,13 +319,127 @@ Object? main() {
       throw StateError('dart_mutant: $leftByTests');
     }
   });
-  return ${config == null ? '(tests.main as dynamic)()' : 'config.testExecutable(tests.main)'};
+  return ${mutant ? '''
+runZoned<Object?>(
+    () => $start,
+    zoneValues: {#test.declarer: _StopsAfterFailure(Declarer.current!)},
+  )''' : start};
+}
+${mutant ? _stopsAfterFailure : ''}''';
+}
+
+const _declarerImports = '''
+import 'package:test_api/src/backend/declarer.dart';
+import 'package:test_api/src/backend/invoker.dart';
+import 'package:test_api/src/backend/live_test.dart';
+''';
+
+/// The part of the wrapper of a mutant that leaves out what comes after a
+/// test that failed ([wrapperSource]).
+///
+/// The declarer is called through `noSuchMethod`, with the arguments it was
+/// given: what `test` and the others take is not the same in every version
+/// of `package:test_api`. Nothing in it needs a later version of the
+/// language than null safety does: a wrapper has the version of the package,
+/// and one that does not compile costs its mutant a start of its own.
+///
+/// `_after` asks at the start of whatever runs how the test or the hook
+/// before it ended, and not a test how it went at its end: a test can still
+/// fail in the `tearDown`s, and be tried again after them.
+const _stopsAfterFailure =
+    '''
+
+/// The test, or the `setUpAll` or `tearDownAll`, that ran last: from the
+/// first that failed on, that one.
+LiveTest? _last;
+
+/// Whether what runs now comes after a test that failed.
+bool _after() {
+  final now = Invoker.current!.liveTest;
+  final last = _last;
+  if (last != null && !identical(last, now) && last.state.result.isFailing) {
+    return true;
+  }
+  _last = now;
+  return false;
+}
+
+class _StopsAfterFailure implements Declarer {
+  _StopsAfterFailure(this._declarer, [this._parent]);
+
+  final Declarer _declarer;
+  final _StopsAfterFailure? _parent;
+
+  /// Whether a test or a hook of this group has run, or of one in it.
+  var _begun = false;
+
+  Object? _run(Function body) {
+    for (_StopsAfterFailure? at = this; at != null; at = at._parent) {
+      at._begun = true;
+    }
+    return body();
+  }
+
+  @override
+  Object? noSuchMethod(Invocation call) {
+    final name = call.memberName;
+    if (name == #test) {
+      return _declare(_declarer.test, call, _testOf);
+    } else if (name == #group) {
+      return _declare(_declarer.group, call, _groupOf);
+    } else if (name == #setUp) {
+      return _declare(_declarer.setUp, call, _unlessAfter);
+    } else if (name == #tearDown) {
+      return _declare(_declarer.tearDown, call, _unlessAfter);
+    } else if (name == #setUpAll) {
+      return _declare(_declarer.setUpAll, call, _unlessAfter);
+    } else if (name == #tearDownAll) {
+      return _declare(_declarer.tearDownAll, call, _unlessNotBegun);
+    }
+    return super.noSuchMethod(call);
+  }
+
+  /// What is declared is the last argument without a name.
+  Object? _declare(
+    Function declare,
+    Invocation call,
+    Object? Function() Function(Function body) wrap,
+  ) {
+    final arguments = call.positionalArguments.toList();
+    arguments.add(wrap(arguments.removeLast() as Function));
+    return Function.apply(declare, arguments, call.namedArguments);
+  }
+
+  Object? Function() _testOf(Function body) => () {
+    if (_after()) {
+      Invoker.current!.skip('$leftOut');
+      return null;
+    }
+    return _run(body);
+  };
+
+  Object? Function() _groupOf(Function body) =>
+      () => runZoned<Object?>(
+        () => body(),
+        zoneValues: {
+          #test.declarer: _StopsAfterFailure(Declarer.current!, this),
+        },
+      );
+
+  Object? Function() _unlessNotBegun(Function body) =>
+      () => _after() && !_begun ? null : body();
+
+  Object? Function() _unlessAfter(Function body) =>
+      () => _after() ? null : _run(body);
 }
 ''';
 
 /// What a wrapper says when it does not run its tests.
 const leftBefore =
     'the tests before these left or changed a file in the working copy';
+
+/// What a test of the wrapper of a mutant says when it is left out.
+const leftOut = 'dart_mutant: left out, a test before this one failed';
 
 /// What a wrapper without a mutant says when its tests have run.
 const leftByTests = 'the tests left or changed a file in the working copy';
@@ -315,8 +457,9 @@ class SuiteRun {
   /// See [suitesOf].
   final Outcome outcome;
 
-  /// How many tests of it ended, without what the test runner adds (the
-  /// loading of the file, `setUpAll`, `tearDownAll`).
+  /// How many tests of it ran to their end, without what the test runner
+  /// adds (the loading of the file, `setUpAll`, `tearDownAll`) and without
+  /// those that were left out ([leftOut]).
   final int tests;
 
   /// From the first event of the wrapper to the last.
@@ -330,6 +473,11 @@ class SuiteRun {
   /// working copy ([leftBefore]).
   final bool dirty;
 }
+
+/// How many characters of what the tests of one wrapper printed and threw
+/// are kept ([suitesOf]). A wrapper with more is unclear, and its mutant
+/// gets a start of the test runner of its own.
+const suiteTextLimit = 16 * 1024 * 1024;
 
 /// The runner's own text for a test that ran out of time.
 final _timedOut = RegExp(r'TimeoutException|Test timed out');
@@ -355,13 +503,46 @@ bool _isHook(String name) =>
 /// - a test started and did not end;
 /// - an error arrived for a test that had ended;
 /// - an error is a test that ran out of time;
+/// - a test was left out ([leftOut]) and none failed: the report gives such
+///   a test the result `success`, and it is no test that passed;
 /// - what the tests printed and threw has the form of a compiler error,
 ///   which a start of the test runner of its own is read as a mutant that
-///   does not compile ([classifyRun]).
+///   does not compile ([classifyRun]);
+/// - what the tests printed and threw is longer than [suiteTextLimit], so
+///   that the rest of it is not kept and not searched for that form.
 ///
 /// A line that is no event (the report was cut off in the middle of one)
 /// is left out, and so is an event of a suite that is no wrapper.
-({Map<int, SuiteRun> suites, bool? done}) suitesOf(String report) {
+({Map<int, SuiteRun> suites, bool? done}) suitesOf(String report) =>
+    suitesOfLines([
+      for (final line in const LineSplitter().convert(report))
+        (text: line, cut: false),
+    ]);
+
+/// How many bytes of a line of the report are read ([suitesOfLines]). An
+/// event whose text is no longer than [suiteTextLimit] is never a longer
+/// line, whatever its characters: a character is at most six bytes of
+/// JSON (`\u0000`), and the rest of the event is far less than 4096.
+const reportLineLimit = 6 * suiteTextLimit + 4096;
+
+/// The test of a `print` or an `error` event, from the start of its line:
+/// the test runner writes `testID` first, and `type` and `time` last.
+final _testOfLine = RegExp(r'^\{"testID":(\d+),');
+
+/// [suitesOf] for the lines of a report, which need not all be in memory
+/// at a time: the report of a start with 190 wrappers can be several GB,
+/// more than can be read as one text.
+///
+/// A line with `cut` is the start of a line that was too long to read
+/// ([reportLineLimit]). It is not read as an event. Its text alone is
+/// more than is kept of a wrapper, so the wrapper of its test is unclear,
+/// as it would be had the line been read; when its start does not say
+/// which test, every wrapper that has begun is. The time of the line,
+/// which is at its end, is not known: such a line does not move the end
+/// of its wrapper, and an error on it is not looked at.
+({Map<int, SuiteRun> suites, bool? done}) suitesOfLines(
+  Iterable<({String text, bool cut})> lines,
+) {
   final position = <int, int>{};
   final suiteOf = <int, int>{};
   final names = <int, String>{};
@@ -371,11 +552,30 @@ bool _isHook(String name) =>
   final ended = <int, int>{};
   final unclear = <int>{};
   final dirty = <int>{};
-  final texts = <int, StringBuffer>{};
+  // The tests that were left out.
+  final out = <int>{};
+  // How many characters of each wrapper were searched for the form of
+  // a compiler error, and in which it was found. The text itself is not
+  // kept: 16 MB for each of 190 wrappers is more than there is.
+  final searched = <int, int>{};
+  final compile = <int>{};
   bool? done;
   int? last;
 
-  for (final line in const LineSplitter().convert(report)) {
+  for (final (text: line, :cut) in lines) {
+    if (cut) {
+      final test = _testOfLine.firstMatch(line)?[1];
+      if (test == null) {
+        unclear.addAll(started.keys);
+      } else {
+        // A number too long to be one is the test of no wrapper.
+        final at = suiteOf[int.tryParse(test)];
+        if (at != null) {
+          unclear.add(at);
+        }
+      }
+      continue;
+    }
     final Object? decoded;
     try {
       decoded = jsonDecode(line);
@@ -416,9 +616,28 @@ bool _isHook(String name) =>
         final at = suiteOf[event['testID']];
         if (at != null) {
           ended[at] = time;
-          texts.putIfAbsent(at, StringBuffer.new)
-            ..writeln(event['error'] ?? event['message'])
-            ..writeln(event['stackTrace']);
+          // No more than the limit is searched: the tests of one wrapper
+          // have given 4.9 GB. An event at a time finds what a search of
+          // them all would: the form has no line break in it, and every
+          // event ends with one.
+          final before = searched[at] ?? 0;
+          final more =
+              '${event['error'] ?? event['message']}\n'
+              '${event['stackTrace']}\n';
+          if (before + more.length > suiteTextLimit) {
+            unclear.add(at);
+          } else {
+            searched[at] = before + more.length;
+            if (classifyRun(
+                  // Of a start that failed, whatever its exit code.
+                  exitCode: null,
+                  output: more,
+                  timedOut: false,
+                ) ==
+                compileError) {
+              compile.add(at);
+            }
+          }
           if (event['type'] == 'error') {
             final error = '${event['error']}';
             if (results.containsKey(event['testID']) ||
@@ -428,6 +647,9 @@ bool _isHook(String name) =>
             if (error.contains(leftBefore)) {
               dirty.add(at);
             }
+          } else if (event['messageType'] == 'skip' &&
+              event['message'] == leftOut) {
+            out.add(event['testID']! as int);
           }
         }
       case 'testDone':
@@ -457,20 +679,17 @@ bool _isHook(String name) =>
         tests.every(results.containsKey) &&
         others.every((id) => results[id] == 'success') &&
         own.isNotEmpty &&
-        classifyRun(
-              // Of a start that failed, whatever its exit code.
-              exitCode: null,
-              output: '${texts[at]}',
-              timedOut: false,
-            ) !=
-            compileError;
+        !compile.contains(at);
+    final passed = own.every((id) => results[id] == 'success');
     suites[at] = SuiteRun(
-      outcome: !clear
+      outcome: !clear || passed && own.any(out.contains)
           ? Outcome.undecided
-          : own.every((id) => results[id] == 'success')
+          : passed
           ? Outcome.passed
           : Outcome.failed,
-      tests: own.where(results.containsKey).length,
+      tests: own
+          .where((id) => results.containsKey(id) && !out.contains(id))
+          .length,
       milliseconds: ended[at]! - started[at]!,
       complete: done != null || at != last,
       dirty: dirty.contains(at),

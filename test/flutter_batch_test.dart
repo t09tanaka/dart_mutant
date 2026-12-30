@@ -52,10 +52,10 @@ class Report {
     'isFailure': false,
   });
 
-  void print(int test, String message) => _add({
+  void print(int test, String message, {String type = 'print'}) => _add({
     'type': 'print',
     'testID': test,
-    'messageType': 'print',
+    'messageType': type,
     'message': message,
   });
 
@@ -387,7 +387,7 @@ void main() {
       expect(at, greaterThan(0));
       expect(text.indexOf('setUpAll('), greaterThan(at));
       expect(
-        text.indexOf('return (tests.main as dynamic)();'),
+        text.indexOf('(tests.main as dynamic)()'),
         greaterThan(text.indexOf('tearDownAll(')),
       );
     });
@@ -398,8 +398,12 @@ void main() {
         text,
         contains("import '../../test/flutter_test_config.dart' as config;"),
       );
-      expect(text, contains('return config.testExecutable(tests.main);'));
+      expect(text, contains('() => config.testExecutable(tests.main),'));
       expect(text, isNot(contains('as dynamic')));
+      expect(
+        source(id: -1, config: '../../test/flutter_test_config.dart'),
+        contains('return config.testExecutable(tests.main);'),
+      );
     });
 
     test('a wrapper of a mutant does not run its tests when the working '
@@ -429,6 +433,40 @@ void main() {
         leftByTests,
         'the tests left or changed a file in the working copy',
       );
+    });
+
+    // What it does is in test/commands/stop_after_failure_test.dart, which
+    // runs it.
+    test('a wrapper of a mutant leaves out what comes after a test that '
+        'failed; one without a mutant leaves out nothing', () {
+      const main = '(tests.main as dynamic)()';
+      expect(
+        source(),
+        contains(
+          'return runZoned<Object?>(\n    () => $main,\n'
+          '    zoneValues: {#test.declarer: '
+          '_StopsAfterFailure(Declarer.current!)},\n  );',
+        ),
+      );
+      expect(source(), contains("Invoker.current!.skip('$leftOut');"));
+      final none = source(id: -1);
+      // Nothing in front of its first import, after the library of the tests
+      // or after its main.
+      expect(
+        none,
+        startsWith(
+          '// Written by dart_mutant for one run, and removed with it.\n'
+          "import 'dart:io';\n\n"
+          "import 'package:flutter_test/flutter_test.dart';\n\n"
+          "import 'package:fixture/a.dart' as target;\n",
+        ),
+      );
+      expect(none, endsWith('\n  return $main;\n}\n'));
+      for (final part in ['test_api', 'dart:async', 'Declarer', leftOut]) {
+        expect(source(), contains(part));
+        expect(none, isNot(contains(part)));
+      }
+      expect(leftOut, 'dart_mutant: left out, a test before this one failed');
     });
 
     test('what is compared: everything in the working copy but .dart_tool '
@@ -467,6 +505,43 @@ void main() {
       // loading and 8 for the four tests, 10 ms apart; 9 with an error.
       expect(suites[0]!.milliseconds, 100);
       expect(suites[1]!.milliseconds, 110);
+    });
+
+    test('the tests left out after one that failed: the wrapper failed, and '
+        'they are not counted', () {
+      final report = Report();
+      final id = report.suite(0);
+      report.test(id, 'first', result: 'failure');
+      for (final name in ['second', 'third']) {
+        final test = report.start(id, name);
+        report
+          ..print(test, leftOut, type: 'skip')
+          ..done(test, 'success');
+      }
+      report.end(success: false);
+      final suite = suitesOf(report.text).suites[0]!;
+      expect(suite.outcome, Outcome.failed);
+      expect(suite.tests, 1);
+    });
+
+    test('a test left out where none failed is not read as one that '
+        'passed', () {
+      Outcome after(String type, String message) {
+        final report = Report();
+        final id = report.suite(0);
+        report.test(id, 'first');
+        final second = report.start(id, 'second');
+        report
+          ..print(second, message, type: type)
+          ..done(second, 'success')
+          ..end(success: true);
+        return suitesOf(report.text).suites[0]!.outcome;
+      }
+
+      expect(after('skip', leftOut), Outcome.undecided);
+      // A test that skips itself, and one that prints the same.
+      expect(after('skip', 'not on this machine'), Outcome.passed);
+      expect(after('print', leftOut), Outcome.passed);
     });
 
     test('a report that says that all passed', () {
@@ -624,6 +699,72 @@ void main() {
       }
     });
 
+    // A RegExp cannot search a text of 2^31 characters or more (a
+    // RangeError): a wrapper whose tests threw 4.9 GB ended a whole run
+    // that way. What is kept of a wrapper is a line for every error and
+    // every stack trace, and "null" for the stack trace a print has not.
+    group('what was printed and thrown is longer than is kept', () {
+      const ofAPrint = 'null'.length + 2;
+      const ofTheError = 'Expected: <1>'.length + 2;
+
+      /// A wrapper whose test prints [printed] characters and then fails.
+      String printing(int printed, {String error = 'Expected: <1>'}) {
+        final report = Report();
+        final id = report.suite(0);
+        final first = report.start(id, 'first');
+        report
+          ..print(first, 'x' * printed)
+          ..error(first, error)
+          ..done(first, 'failure')
+          ..end(success: false);
+        return report.text;
+      }
+
+      test('the limit is 16 MB', () {
+        expect(suiteTextLimit, 16 * 1024 * 1024);
+      });
+
+      test('as long as the limit, the failure is believed', () {
+        final text = printing(suiteTextLimit - ofAPrint - ofTheError);
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.failed);
+      });
+
+      test('one character longer, it is not', () {
+        final text = printing(suiteTextLimit - ofAPrint - ofTheError + 1);
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.undecided);
+      });
+
+      test('as long as the limit before the last of it, it is not', () {
+        final text = printing(suiteTextLimit - ofAPrint);
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.undecided);
+      });
+
+      test('the form of a compiler error is still found under the limit', () {
+        final text = printing(
+          suiteTextLimit - ofAPrint - 'a.dart:3:4: Error: bad'.length - 2,
+          error: 'a.dart:3:4: Error: bad',
+        );
+        expect(suitesOf(text).suites[0]!.outcome, Outcome.undecided);
+      });
+
+      test('a wrapper after it is read as before', () {
+        final report = Report();
+        final id = report.suite(0);
+        final first = report.start(id, 'first');
+        report
+          ..print(first, 'x' * suiteTextLimit)
+          ..error(first, 'Expected: <1>')
+          ..done(first, 'failure')
+          ..wrapper(1, fails: 'first')
+          ..wrapper(2)
+          ..end(success: false);
+        final suites = suitesOf(report.text).suites;
+        expect(suites[0]!.outcome, Outcome.undecided);
+        expect(suites[1]!.outcome, Outcome.failed);
+        expect(suites[2]!.outcome, Outcome.passed);
+      });
+    });
+
     test('what is no event, and what is not of a wrapper, is left out', () {
       final report = Report()..wrapper(0, fails: 'first');
       final other = report.suite(0, path: '/copy/test/a_test.dart');
@@ -663,6 +804,193 @@ void main() {
       final suite = suitesOf(report.text).suites[0]!;
       expect(suite.outcome, Outcome.undecided);
       expect(suite.tests, 0);
+    });
+  });
+
+  group('suitesOfLines', () {
+    List<({String text, bool cut})> lines(String text) => [
+      for (final line in const LineSplitter().convert(text))
+        (text: line, cut: false),
+    ];
+
+    /// The start of a line of the test runner that was longer than is
+    /// read: an event of the test [test], or of none.
+    ({String text, bool cut}) cut({int? test}) => (
+      text: test == null
+          ? '{"suite":{"id":1,"platform":"vm","path":"/copy/xxxxx'
+          : '{"testID":$test,"messageType":"print","message":"xxxxx',
+      cut: true,
+    );
+
+    /// Three wrappers whose tests passed. The tests of the second have
+    /// the ids 9 to 11 (the last is its tearDownAll), and its suite has
+    /// the id 6.
+    Report three() => Report()
+      ..wrapper(0)
+      ..wrapper(1)
+      ..wrapper(2)
+      ..end(success: true);
+
+    test('says of the lines of a report what suitesOf says of the report', () {
+      final report = Report()
+        ..wrapper(0)
+        ..wrapper(1, fails: 'first')
+        ..end(success: false);
+      final (:suites, :done) = suitesOfLines(lines(report.text));
+      expect(done, isFalse);
+      expect(suites.keys, [0, 1]);
+      expect(suites[0]!.outcome, Outcome.passed);
+      expect(suites[1]!.outcome, Outcome.failed);
+      expect(suites[1]!.tests, 2);
+    });
+
+    test('a line can be as long as an event whose text is at the limit, '
+        'whatever its characters', () {
+      expect(reportLineLimit, 6 * suiteTextLimit + 4096);
+    });
+
+    test('a line that was cut makes the wrapper of its test unclear, and '
+        'no other', () {
+      final all = lines(three().text);
+      final second = all.indexWhere(
+        (line) => line.text.contains('"suite":{"id":6,'),
+      );
+      expect(second, greaterThan(0));
+      for (final test in [9, 10, 11]) {
+        // After the start of the test: the tests of a wrapper follow
+        // its suite, a line each for the start and the end.
+        final at = all.indexWhere(
+          (line) => line.text.contains('"test":{"id":$test,'),
+        );
+        expect(at, greaterThan(second), reason: '$test');
+        final suites = suitesOfLines([
+          ...all.take(at + 1),
+          cut(test: test),
+          ...all.skip(at + 1),
+        ]).suites;
+        expect(suites[0]!.outcome, Outcome.passed, reason: '$test');
+        expect(suites[1]!.outcome, Outcome.undecided, reason: '$test');
+        expect(suites[1]!.tests, 2, reason: '$test');
+        expect(suites[2]!.outcome, Outcome.passed, reason: '$test');
+      }
+    });
+
+    test('a line that was cut and does not say which test makes every '
+        'wrapper that has begun unclear, and none after it', () {
+      final all = lines(three().text);
+      final third = all.lastIndexWhere((line) => line.text.contains('"suite"'));
+      for (final (at, clear) in [(third, 1), (third + 1, 0)]) {
+        for (final line in [
+          cut(),
+          // The test is not the first thing of the line.
+          (text: '{"messageType":"print","testID":3,"message":"x', cut: true),
+          (text: '{"testID": 3,"message":"x', cut: true),
+        ]) {
+          final suites = suitesOfLines([
+            ...all.take(at),
+            line,
+            ...all.skip(at),
+          ]).suites;
+          expect(suites.values.map((suite) => suite.outcome), [
+            for (var position = 0; position < 3; position++)
+              position < 3 - clear ? Outcome.undecided : Outcome.passed,
+          ], reason: '$at $line');
+        }
+      }
+      // Before any wrapper began there is none to doubt.
+      final suites = suitesOfLines([cut(), ...all]).suites;
+      expect(suites.values.map((suite) => suite.outcome), [
+        Outcome.passed,
+        Outcome.passed,
+        Outcome.passed,
+      ]);
+    });
+
+    test('a line that was cut and names a test with a number that is none '
+        'changes nothing', () {
+      final all = lines(three().text);
+      final suites = suitesOfLines([
+        ...all.take(all.length - 1),
+        (text: '{"testID":${'9' * 30},"message":"x', cut: true),
+        all.last,
+      ]).suites;
+      expect(suites.values.map((suite) => suite.outcome), [
+        Outcome.passed,
+        Outcome.passed,
+        Outcome.passed,
+      ]);
+    });
+
+    test('a line that was cut and names a test of no wrapper changes '
+        'nothing', () {
+      final all = lines(three().text);
+      final suites = suitesOfLines([
+        ...all.take(all.length - 1),
+        cut(test: 999),
+        all.last,
+      ]).suites;
+      expect(suites.values.map((suite) => suite.outcome), [
+        Outcome.passed,
+        Outcome.passed,
+        Outcome.passed,
+      ]);
+    });
+
+    test('a line that was cut is not read as an event, whatever its '
+        'start says', () {
+      final all = lines(three().text)..removeLast();
+      // Whole, this line would say that the run is done.
+      final read = suitesOfLines([
+        ...all,
+        (text: '{"success":true,"type":"done","time":1}', cut: true),
+      ]);
+      expect(read.done, isNull);
+      expect(read.suites[2]!.complete, isFalse);
+    });
+
+    test('what the tests printed is searched for the form of a compiler '
+        'error an event at a time, and not across two', () {
+      Outcome after(List<String> prints) {
+        final report = Report();
+        final id = report.suite(0);
+        final first = report.start(id, 'first');
+        for (final text in prints) {
+          report.print(first, text);
+        }
+        report
+          ..error(first, 'Expected: <1>')
+          ..done(first, 'failure')
+          ..end(success: false);
+        return suitesOfLines(lines(report.text)).suites[0]!.outcome;
+      }
+
+      expect(after(['a.dart:3:4: Error: bad']), Outcome.undecided);
+      expect(after(['x', 'a.dart:3:4: Error: bad', 'y']), Outcome.undecided);
+      expect(after(['a.dart:3:4: Err', 'or: bad']), Outcome.failed);
+    });
+
+    test('the limit is for all the events of a wrapper together', () {
+      const ofAPrint = 'null'.length + 2;
+      const ofTheError = 'Expected: <1>'.length + 2;
+      Outcome after(List<int> prints) {
+        final report = Report();
+        final id = report.suite(0);
+        final first = report.start(id, 'first');
+        for (final length in prints) {
+          report.print(first, 'x' * length);
+        }
+        report
+          ..error(first, 'Expected: <1>')
+          ..done(first, 'failure')
+          ..end(success: false);
+        return suitesOfLines(lines(report.text)).suites[0]!.outcome;
+      }
+
+      const third = (suiteTextLimit - ofTheError) ~/ 3 - ofAPrint;
+      const rest = (suiteTextLimit - ofTheError) % 3;
+      expect(after([third, third, third + rest]), Outcome.failed);
+      expect(after([third, third, third + rest + 1]), Outcome.undecided);
+      expect(after([third, third + rest + 1, third]), Outcome.undecided);
     });
   });
 

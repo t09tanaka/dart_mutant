@@ -20,7 +20,8 @@ import 'package:test/test.dart';
 /// test file of its own that puts it to work and calls the tests, and one
 /// start of `flutter test` runs these files one after the other, each in
 /// the process `flutter test` gives every test file. That start has no
-/// `--fail-fast`: a test file of which a test failed is run to its end.
+/// `--fail-fast`: a test file of which a test failed leaves out its other
+/// tests itself, and runs the `tearDownAll`s of the groups it was in.
 ///
 /// This test needs `flutter` on the PATH, and is skipped without it.
 ///
@@ -30,8 +31,8 @@ import 'package:test/test.dart';
 ///   `async`, and a test that writes what looks like a failure in a report
 ///   of the test runner to the standard output.
 /// - `shelf`: **what the start without `--fail-fast` leaves in the
-///   package.** A test leaves a file when it fails, with mutants that have
-///   failed a test before it: a start with `--fail-fast` never gets there.
+///   package.** A `tearDownAll` leaves a file, with mutants that have failed
+///   a test before it: a start with `--fail-fast` never gets there.
 ///   Two other mutants pass as long as that file is not there. Run after a
 ///   mutant that left it, they would be killed by mistake: a test file of a
 ///   mutant that finds something in the working copy that was not there at
@@ -155,8 +156,8 @@ void main() {
   /// The mutants that the start for many mutants would kill by mistake,
   /// each for the reason its file is there for.
   const survivors = <String>[
-    // Count what is half unpacked: they pass while no test that failed
-    // after another left a parcel on the shelf.
+    // Count what is half unpacked: they pass while no tearDownAll after a
+    // test that failed left a parcel on the shelf.
     'lib/shelf.dart#8 ConditionalExpression false 21:9-21:38',
     'lib/shelf.dart#10 BlockStatement {} 21:40-23:6',
     'lib/shelf.dart#? MethodExpression startsWith 21:21-21:29',
